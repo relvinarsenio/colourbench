@@ -596,7 +596,7 @@ template <TerminalBackend Backend>
 
 template <TerminalBackend Backend> [[nodiscard]] auto run(Backend& terminal, const Options& options) -> Result<void> {
     if (!terminal.write(begin_screen)) { return fail(terminal.last_error("write"sv)); }
-    const scope_exit leave_screen { [&terminal]() noexcept { static_cast<void>(terminal.write(end_screen)); } };
+    const stx::scope_exit leave_screen { [&terminal]() noexcept { static_cast<void>(terminal.write(end_screen)); } };
 
     FrameRenderer renderer { options };
     FrameMeter meter;
@@ -755,25 +755,27 @@ static_assert(TerminalBackend<Console>);
 
     interrupt_flag.store(false, std::memory_order_relaxed);
     if (!::SetConsoleCtrlHandler(&on_control_event, TRUE)) { return fail(win32_message("SetConsoleCtrlHandler"sv)); }
-    const scope_exit remove_control_handler { []() noexcept { ::SetConsoleCtrlHandler(&on_control_event, FALSE); } };
+    const stx::scope_exit remove_control_handler { []() noexcept {
+        ::SetConsoleCtrlHandler(&on_control_event, FALSE);
+    } };
 
     const auto previous_code_page = ::GetConsoleOutputCP();
     if (previous_code_page == 0) { return fail(win32_message("GetConsoleOutputCP"sv)); }
     if (!::SetConsoleOutputCP(CP_UTF8)) { return fail(win32_message("SetConsoleOutputCP"sv)); }
-    const scope_exit restore_code_page { [previous_code_page]() noexcept {
+    const stx::scope_exit restore_code_page { [previous_code_page]() noexcept {
         ::SetConsoleOutputCP(previous_code_page);
     } };
 
     const auto previous_output_mode
         = enable_console_flags(output, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     if (!previous_output_mode) { return std::unexpected { previous_output_mode.error() }; }
-    const scope_exit restore_output_mode { [output, mode = *previous_output_mode]() noexcept {
+    const stx::scope_exit restore_output_mode { [output, mode = *previous_output_mode]() noexcept {
         ::SetConsoleMode(output, mode);
     } };
 
     const auto previous_input_mode = enable_console_flags(input, ENABLE_WINDOW_INPUT | ENABLE_PROCESSED_INPUT);
     if (!previous_input_mode) { return std::unexpected { previous_input_mode.error() }; }
-    const scope_exit restore_input_mode { [input, mode = *previous_input_mode]() noexcept {
+    const stx::scope_exit restore_input_mode { [input, mode = *previous_input_mode]() noexcept {
         ::SetConsoleMode(input, mode);
     } };
 
