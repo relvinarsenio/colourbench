@@ -15,10 +15,10 @@
 #pragma once
 
 #if defined(_MSVC_LANG)
-#if _MSVC_LANG < 202302L
+#if _MSVC_LANG <= 202002L
 #error "scope.hpp requires C++23 or later"
 #endif
-#elif __cplusplus < 202302L
+#elif __cplusplus <= 202002L
 #error "scope.hpp requires C++23 or later"
 #endif
 
@@ -51,25 +51,23 @@ concept scope_function_argument = std::constructible_from<EF, EFP> && std::invoc
     && (std::is_reference_v<EF> || std::is_nothrow_constructible_v<EF, EFP> || std::is_constructible_v<EF, EFP&>);
 
 template <typename EF, bool CallOnConstructionFailure, typename EFP>
-[[nodiscard]] constexpr EF make_scope_function(EFP&& function) noexcept(
-    std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>) {
+[[nodiscard]] constexpr decltype(auto) scope_function_source(EFP& function) noexcept(
+    !std::is_reference_v<EF> || std::is_nothrow_constructible_v<EF, EFP&>) {
     if constexpr (std::is_reference_v<EF>) {
-        return static_cast<EF>(function);
-    } else if constexpr (!std::is_lvalue_reference_v<EFP> && std::is_nothrow_constructible_v<EF, EFP>) {
-        return EF(std::forward<EFP>(function));
-    } else if constexpr (std::is_nothrow_constructible_v<EF, EFP&>) {
-        return EF(function);
-    } else {
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
         try {
-            return EF(function);
+            return static_cast<EF>(function);
         } catch (...) {
             if constexpr (CallOnConstructionFailure) { function(); }
             throw;
         }
 #else
-        return EF(function);
+        return static_cast<EF>(function);
 #endif
+    } else if constexpr (!std::is_lvalue_reference_v<EFP> && std::is_nothrow_constructible_v<EF, EFP>) {
+        return static_cast<EFP&&>(function);
+    } else {
+        return static_cast<std::remove_reference_t<EFP>&>(function);
     }
 }
 
@@ -95,7 +93,16 @@ public:
         requires scope_function_argument<EF, EFP>
     constexpr explicit scope_guard_storage(EFP&& function) noexcept(
         std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>)
-        : exit_function_(make_scope_function<EF, true>(std::forward<EFP>(function))) {}
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try
+#endif
+        : exit_function_(scope_function_source<EF, true, EFP>(function)) {
+    }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    catch (...) {
+        if constexpr (!std::is_reference_v<EF>) { function(); }
+    }
+#endif
 
     constexpr scope_guard_storage(scope_guard_storage&& rhs) noexcept(
         std::is_nothrow_move_constructible_v<EF> || std::is_nothrow_copy_constructible_v<EF>)
@@ -135,7 +142,16 @@ public:
         requires scope_function_argument<EF, EFP>
     explicit scope_guard_storage(EFP&& function) noexcept(
         std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>)
-        : exit_function_(make_scope_function<EF, CallOnConstructionFailure>(std::forward<EFP>(function))) {}
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try
+#endif
+        : exit_function_(scope_function_source<EF, CallOnConstructionFailure, EFP>(function)) {
+    }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    catch (...) {
+        if constexpr (CallOnConstructionFailure && !std::is_reference_v<EF>) { function(); }
+    }
+#endif
 
     scope_guard_storage(scope_guard_storage&& rhs) noexcept(
         std::is_nothrow_move_constructible_v<EF> || std::is_nothrow_copy_constructible_v<EF>)
@@ -352,8 +368,9 @@ public:
     }
 
     template <typename RR>
-        requires(std::is_nothrow_assignable_v<resource_storage_type&, RR>
-            || std::is_assignable_v<resource_storage_type&, const std::remove_reference_t<RR>&>)
+        requires(!std::reference_constructs_from_temporary_v<R, RR>
+            && (std::is_nothrow_assignable_v<resource_storage_type&, RR>
+                || std::is_assignable_v<resource_storage_type&, const std::remove_reference_t<RR>&>))
     constexpr void reset(RR&& resource) {
         static_assert(
             requires(D& deleter, RR& incoming_resource) { deleter(incoming_resource); },
@@ -568,8 +585,9 @@ public:
     constexpr void reset() noexcept { storage_.reset(); }
 
     template <typename RR>
-        requires(std::is_nothrow_assignable_v<resource_storage_type&, RR>
-            || std::is_assignable_v<resource_storage_type&, const std::remove_reference_t<RR>&>)
+        requires(!std::reference_constructs_from_temporary_v<R, RR>
+            && (std::is_nothrow_assignable_v<resource_storage_type&, RR>
+                || std::is_assignable_v<resource_storage_type&, const std::remove_reference_t<RR>&>))
     constexpr void reset(RR&& resource) {
         storage_.reset(std::forward<RR>(resource));
     }
