@@ -403,8 +403,6 @@ template <typename R, typename D>
 concept unique_resource_types = unique_resource_resource<R> && unique_resource_value<D>
     && requires(D& deleter, resource_argument_t<R> resource) { deleter(resource); };
 
-struct unique_resource_access;
-
 } // namespace detail
 
 template <typename EF>
@@ -522,7 +520,10 @@ class [[nodiscard]] unique_resource {
         && (std::is_nothrow_constructible_v<D, DD> || std::is_nothrow_constructible_v<D, DD&>))
         : storage_(std::forward<RR>(resource), std::forward<DD>(deleter), execute_on_reset) {}
 
-    friend struct detail::unique_resource_access;
+    template <typename RR, typename DD, typename S>
+    friend constexpr unique_resource<std::decay_t<RR>, std::decay_t<DD>> make_unique_resource_checked(
+        RR&&, const S&, DD&&) noexcept(std::is_nothrow_constructible_v<std::decay_t<RR>, RR>
+        && std::is_nothrow_constructible_v<std::decay_t<DD>, DD>);
 
 public:
     constexpr unique_resource()
@@ -594,20 +595,6 @@ public:
 
 template <typename R, typename D> unique_resource(R, D) -> unique_resource<R, D>;
 
-namespace detail {
-
-struct unique_resource_access {
-    template <typename R, typename D, typename RR, typename DD>
-    [[nodiscard]] static constexpr unique_resource<R, D> make(RR&& resource, DD&& deleter,
-        bool execute_on_reset) noexcept(noexcept(unique_resource<R, D>(typename unique_resource<R, D>::factory_tag {},
-        std::forward<RR>(resource), std::forward<DD>(deleter), execute_on_reset))) {
-        return unique_resource<R, D>(typename unique_resource<R, D>::factory_tag {}, std::forward<RR>(resource),
-            std::forward<DD>(deleter), execute_on_reset);
-    }
-};
-
-} // namespace detail
-
 template <typename R, typename D, typename S = std::decay_t<R>>
 [[nodiscard]] constexpr unique_resource<std::decay_t<R>, std::decay_t<D>> make_unique_resource_checked(
     R&& resource, const S& invalid, D&& deleter) noexcept(std::is_nothrow_constructible_v<std::decay_t<R>, R>
@@ -617,8 +604,11 @@ template <typename R, typename D, typename S = std::decay_t<R>>
             { (resource == invalid) ? true : false } -> std::same_as<bool>;
         }, "The resource must be comparable with the invalid value");
     const bool is_valid = !((resource == invalid) ? true : false);
-    return detail::unique_resource_access::make<std::decay_t<R>, std::decay_t<D>>(
-        std::forward<R>(resource), std::forward<D>(deleter), is_valid);
+
+    using result_type = unique_resource<std::decay_t<R>, std::decay_t<D>>;
+
+    return result_type(
+        typename result_type::factory_tag {}, std::forward<R>(resource), std::forward<D>(deleter), is_valid);
 }
 
 } // namespace stx
