@@ -39,10 +39,22 @@ namespace detail {
 template <typename R> using resource_argument_t = std::conditional_t<std::is_reference_v<R>, R, R&>;
 
 template <typename EF>
-concept scope_exit_function = !std::is_rvalue_reference_v<EF> && std::invocable<EF&>
-    && ((std::is_object_v<EF> && std::destructible<EF>)
-        || (std::is_lvalue_reference_v<EF>
-            && (std::is_object_v<std::remove_reference_t<EF>> || std::is_function_v<std::remove_reference_t<EF>>)));
+concept scope_exit_object = std::is_object_v<EF> && std::destructible<EF>;
+
+template <typename EF>
+concept scope_exit_reference = std::is_lvalue_reference_v<EF>
+    && (std::is_object_v<std::remove_reference_t<EF>> || std::is_function_v<std::remove_reference_t<EF>>);
+
+template <typename EF>
+concept scope_exit_function
+    = !std::is_rvalue_reference_v<EF> && std::invocable<EF&> && (scope_exit_object<EF> || scope_exit_reference<EF>);
+
+template <typename T>
+concept nothrow_movable_or_copyable = std::is_nothrow_move_constructible_v<T> || std::is_copy_constructible_v<T>;
+
+template <typename T, typename U>
+concept non_narrowing_resource_constructible
+    = std::is_constructible_v<T, U> && (!std::is_scalar_v<T> || requires(U&& value) { T { std::forward<U>(value) }; });
 
 template <typename EF, typename EFP>
 concept scope_function_argument = std::constructible_from<EF, EFP> && std::invocable<EFP&>
@@ -50,20 +62,11 @@ concept scope_function_argument = std::constructible_from<EF, EFP> && std::invoc
         || (std::is_lvalue_reference_v<EFP> && !std::reference_constructs_from_temporary_v<EF, EFP>))
     && (std::is_reference_v<EF> || std::is_nothrow_constructible_v<EF, EFP> || std::is_constructible_v<EF, EFP&>);
 
-template <typename EF, bool CallOnConstructionFailure, typename EFP>
+template <typename EF, typename EFP>
 [[nodiscard]] constexpr decltype(auto) scope_function_source(EFP& function) noexcept(
     !std::is_reference_v<EF> || std::is_nothrow_constructible_v<EF, EFP&>) {
     if constexpr (std::is_reference_v<EF>) {
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-        try {
-            return static_cast<EF>(function);
-        } catch (...) {
-            if constexpr (CallOnConstructionFailure) { function(); }
-            throw;
-        }
-#else
         return static_cast<EF>(function);
-#endif
     } else if constexpr (!std::is_lvalue_reference_v<EFP> && std::is_nothrow_constructible_v<EF, EFP>) {
         return static_cast<EFP&&>(function);
     } else {
@@ -73,6 +76,28 @@ template <typename EF, bool CallOnConstructionFailure, typename EFP>
 
 template <typename EF, bool TrackExceptions, bool CallOnConstructionFailure = true> class scope_guard_storage;
 
+template <typename F, bool CallOnConstructionFailure> class construction_rollback {
+    template <typename, bool, bool> friend class scope_guard_storage;
+
+    F& function_;
+    bool active_ { true };
+
+    constexpr explicit construction_rollback(F& function) noexcept
+        : function_(function) {}
+
+    constexpr ~construction_rollback() noexcept {
+        if constexpr (CallOnConstructionFailure) {
+            if (active_) { function_(); }
+        }
+    }
+
+    constexpr void dismiss() noexcept { active_ = false; }
+
+public:
+    construction_rollback(const construction_rollback&)            = delete;
+    construction_rollback& operator=(const construction_rollback&) = delete;
+};
+
 template <typename EF> class scope_guard_storage<EF, false, true> {
 protected:
     [[no_unique_address]] EF exit_function_;
@@ -81,11 +106,18 @@ protected:
     [[nodiscard]] static constexpr decltype(auto) select_move_source(scope_guard_storage& rhs) noexcept {
         if constexpr (std::is_reference_v<EF>) {
             return (rhs.exit_function_);
-        } else if constexpr (std::is_nothrow_move_constructible_v<EF>) {
-            return std::move(rhs.exit_function_);
         } else {
-            return (rhs.exit_function_);
+            return std::move_if_noexcept(rhs.exit_function_);
         }
+    }
+
+private:
+    template <typename EFP>
+    constexpr scope_guard_storage(EFP&& function,
+        construction_rollback<std::remove_reference_t<EFP>, true>&&
+            rollback) noexcept(std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>)
+        : exit_function_(scope_function_source<EF, EFP>(function)) {
+        rollback.dismiss();
     }
 
 public:
@@ -93,20 +125,12 @@ public:
         requires scope_function_argument<EF, EFP>
     constexpr explicit scope_guard_storage(EFP&& function) noexcept(
         std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>)
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-        try
-#endif
-        : exit_function_(scope_function_source<EF, true, EFP>(function)) {
-    }
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-    catch (...) {
-        if constexpr (!std::is_reference_v<EF>) { function(); }
-    }
-#endif
+        : scope_guard_storage(
+              std::forward<EFP>(function), construction_rollback<std::remove_reference_t<EFP>, true> { function }) {}
 
     constexpr scope_guard_storage(scope_guard_storage&& rhs) noexcept(
         std::is_nothrow_move_constructible_v<EF> || std::is_nothrow_copy_constructible_v<EF>)
-        requires(std::is_nothrow_move_constructible_v<EF> || std::is_copy_constructible_v<EF>)
+        requires nothrow_movable_or_copyable<EF>
         : exit_function_(select_move_source(rhs))
         , execute_on_destruction_(std::exchange(rhs.execute_on_destruction_, false)) {}
 
@@ -130,11 +154,18 @@ protected:
     [[nodiscard]] static constexpr decltype(auto) select_move_source(scope_guard_storage& rhs) noexcept {
         if constexpr (std::is_reference_v<EF>) {
             return (rhs.exit_function_);
-        } else if constexpr (std::is_nothrow_move_constructible_v<EF>) {
-            return std::move(rhs.exit_function_);
         } else {
-            return (rhs.exit_function_);
+            return std::move_if_noexcept(rhs.exit_function_);
         }
+    }
+
+private:
+    template <typename EFP>
+    scope_guard_storage(EFP&& function,
+        construction_rollback<std::remove_reference_t<EFP>, CallOnConstructionFailure>&&
+            rollback) noexcept(std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>)
+        : exit_function_(scope_function_source<EF, EFP>(function)) {
+        rollback.dismiss();
     }
 
 public:
@@ -142,20 +173,12 @@ public:
         requires scope_function_argument<EF, EFP>
     explicit scope_guard_storage(EFP&& function) noexcept(
         std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>)
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-        try
-#endif
-        : exit_function_(scope_function_source<EF, CallOnConstructionFailure, EFP>(function)) {
-    }
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-    catch (...) {
-        if constexpr (CallOnConstructionFailure && !std::is_reference_v<EF>) { function(); }
-    }
-#endif
+        : scope_guard_storage(std::forward<EFP>(function),
+              construction_rollback<std::remove_reference_t<EFP>, CallOnConstructionFailure> { function }) {}
 
     scope_guard_storage(scope_guard_storage&& rhs) noexcept(
         std::is_nothrow_move_constructible_v<EF> || std::is_nothrow_copy_constructible_v<EF>)
-        requires(std::is_nothrow_move_constructible_v<EF> || std::is_copy_constructible_v<EF>)
+        requires nothrow_movable_or_copyable<EF>
         : exit_function_(select_move_source(rhs))
         , execute_on_destruction_(rhs.execute_on_destruction_)
         , uncaught_on_creation_(rhs.uncaught_on_creation_) {
@@ -196,7 +219,12 @@ private:
         try
 #endif
     {
-        if constexpr (std::is_nothrow_constructible_v<resource_storage_type, RR>) {
+        if constexpr (std::is_scalar_v<resource_storage_type>
+            && !std::is_nothrow_constructible_v<resource_storage_type, RR>) {
+            return resource_storage_type { resource };
+        } else if constexpr (std::is_scalar_v<resource_storage_type>) {
+            return resource_storage_type { std::forward<RR>(resource) };
+        } else if constexpr (std::is_nothrow_constructible_v<resource_storage_type, RR>) {
             return resource_storage_type(std::forward<RR>(resource));
         } else {
             return resource_storage_type(resource);
@@ -234,19 +262,11 @@ private:
     }
 
     constexpr void construct_deleter_from(unique_resource_storage& rhs) {
-        if constexpr (std::is_nothrow_move_constructible_v<D>) {
-            deleter_.emplace(std::move(*rhs.deleter_));
-        } else {
-            deleter_.emplace(*rhs.deleter_);
-        }
+        deleter_.emplace(std::move_if_noexcept(*rhs.deleter_));
     }
 
     [[nodiscard]] static constexpr resource_storage_type move_or_copy_resource(resource_storage_type& resource) {
-        if constexpr (std::is_nothrow_move_constructible_v<resource_storage_type>) {
-            return resource_storage_type(std::move(resource));
-        } else {
-            return resource_storage_type(resource);
-        }
+        return std::move_if_noexcept(resource);
     }
 
 public:
@@ -257,9 +277,9 @@ public:
         , execute_on_reset_ { false } {}
 
     template <typename RR, typename DD>
-        requires std::is_constructible_v<resource_storage_type, RR> && std::is_constructible_v<D, DD>
+        requires non_narrowing_resource_constructible<resource_storage_type, RR> && std::is_constructible_v<D, DD>
                      && (std::is_nothrow_constructible_v<resource_storage_type, RR>
-                         || std::is_constructible_v<resource_storage_type, RR&>)
+                         || non_narrowing_resource_constructible<resource_storage_type, RR&>)
                      && (std::is_nothrow_constructible_v<D, DD> || std::is_constructible_v<D, DD&>)
     constexpr unique_resource_storage(RR&& resource, DD&& deleter, bool execute_on_reset) noexcept(
         (std::is_nothrow_constructible_v<resource_storage_type, RR>
@@ -302,9 +322,7 @@ public:
 
     constexpr unique_resource_storage(unique_resource_storage&& rhs) noexcept(
         std::is_nothrow_move_constructible_v<resource_storage_type> && std::is_nothrow_move_constructible_v<D>)
-        requires(std::is_nothrow_move_constructible_v<resource_storage_type>
-                    || std::is_copy_constructible_v<resource_storage_type>)
-                    && (std::is_nothrow_move_constructible_v<D> || std::is_copy_constructible_v<D>)
+        requires nothrow_movable_or_copyable<resource_storage_type> && nothrow_movable_or_copyable<D>
         : resource_(move_or_copy_resource(rhs.resource_))
         , deleter_ {}
         , execute_on_reset_ { false } {
@@ -336,8 +354,8 @@ public:
     constexpr unique_resource_storage& operator=(unique_resource_storage&& rhs) noexcept(
         std::is_nothrow_move_assignable_v<resource_storage_type> && std::is_nothrow_move_assignable_v<D>)
         requires(std::is_nothrow_move_assignable_v<resource_storage_type>
-                    || std::is_assignable_v<resource_storage_type&, resource_storage_type&>)
-        && (std::is_nothrow_move_assignable_v<D> || std::is_assignable_v<D&, D&>)
+                    || std::is_copy_assignable_v<resource_storage_type>)
+        && (std::is_nothrow_move_assignable_v<D> || std::is_copy_assignable_v<D>)
     {
         reset();
 
@@ -346,14 +364,14 @@ public:
             resource_ = std::move(rhs.resource_);
             *deleter_ = std::move(*rhs.deleter_);
         } else if constexpr (std::is_nothrow_move_assignable_v<resource_storage_type>) {
-            *deleter_ = *rhs.deleter_;
+            *deleter_ = std::as_const(*rhs.deleter_);
             resource_ = std::move(rhs.resource_);
         } else if constexpr (std::is_nothrow_move_assignable_v<D>) {
-            resource_ = rhs.resource_;
+            resource_ = std::as_const(rhs.resource_);
             *deleter_ = std::move(*rhs.deleter_);
         } else {
-            resource_ = rhs.resource_;
-            *deleter_ = *rhs.deleter_;
+            resource_ = std::as_const(rhs.resource_);
+            *deleter_ = std::as_const(*rhs.deleter_);
         }
 
         execute_on_reset_ = std::exchange(rhs.execute_on_reset_, false);
@@ -434,20 +452,15 @@ public:
         std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>)
         : base(std::forward<EFP>(function)) {}
 
-    constexpr scope_exit(scope_exit&& rhs) noexcept(
-        std::is_nothrow_move_constructible_v<EF> || std::is_nothrow_copy_constructible_v<EF>)
-        requires(std::is_nothrow_move_constructible_v<EF> || std::is_copy_constructible_v<EF>)
-        : base(std::move(rhs)) {}
+    scope_exit(scope_exit&&)
+        requires detail::nothrow_movable_or_copyable<EF>
+    = default;
 
     constexpr ~scope_exit() noexcept {
         if (this->execute_on_destruction()) { this->exit_function()(); }
     }
 
-    scope_exit(const scope_exit&)            = delete;
-    scope_exit& operator=(const scope_exit&) = delete;
-    scope_exit& operator=(scope_exit&&)      = delete;
-
-    constexpr void release() noexcept { base::release(); }
+    using base::release;
 };
 
 template <typename EF>
@@ -462,10 +475,9 @@ public:
         std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>)
         : base(std::forward<EFP>(function)) {}
 
-    scope_fail(scope_fail&& rhs) noexcept(
-        std::is_nothrow_move_constructible_v<EF> || std::is_nothrow_copy_constructible_v<EF>)
-        requires(std::is_nothrow_move_constructible_v<EF> || std::is_copy_constructible_v<EF>)
-        : base(std::move(rhs)) {}
+    scope_fail(scope_fail&&)
+        requires detail::nothrow_movable_or_copyable<EF>
+    = default;
 
     ~scope_fail() noexcept {
         if (this->execute_on_destruction() && std::uncaught_exceptions() > this->uncaught_on_creation()) {
@@ -473,11 +485,7 @@ public:
         }
     }
 
-    scope_fail(const scope_fail&)            = delete;
-    scope_fail& operator=(const scope_fail&) = delete;
-    scope_fail& operator=(scope_fail&&)      = delete;
-
-    constexpr void release() noexcept { base::release(); }
+    using base::release;
 };
 
 template <typename EF>
@@ -492,10 +500,9 @@ public:
         std::is_nothrow_constructible_v<EF, EFP> || std::is_nothrow_constructible_v<EF, EFP&>)
         : base(std::forward<EFP>(function)) {}
 
-    scope_success(scope_success&& rhs) noexcept(
-        std::is_nothrow_move_constructible_v<EF> || std::is_nothrow_copy_constructible_v<EF>)
-        requires(std::is_nothrow_move_constructible_v<EF> || std::is_copy_constructible_v<EF>)
-        : base(std::move(rhs)) {}
+    scope_success(scope_success&&)
+        requires detail::nothrow_movable_or_copyable<EF>
+    = default;
 
     ~scope_success() noexcept(noexcept(std::declval<EF&>()())) {
         if (this->execute_on_destruction() && std::uncaught_exceptions() <= this->uncaught_on_creation()) {
@@ -503,11 +510,7 @@ public:
         }
     }
 
-    scope_success(const scope_success&)            = delete;
-    scope_success& operator=(const scope_success&) = delete;
-    scope_success& operator=(scope_success&&)      = delete;
-
-    constexpr void release() noexcept { base::release(); }
+    using base::release;
 };
 
 template <typename EF> scope_exit(EF) -> scope_exit<EF>;
@@ -527,9 +530,10 @@ class [[nodiscard]] unique_resource {
     struct factory_tag {};
 
     template <typename RR, typename DD>
-        requires std::is_constructible_v<resource_storage_type, RR> && std::is_constructible_v<D, DD>
+        requires detail::non_narrowing_resource_constructible<resource_storage_type, RR>
+        && std::is_constructible_v<D, DD>
         && (std::is_nothrow_constructible_v<resource_storage_type, RR>
-            || std::is_constructible_v<resource_storage_type, RR&>)
+            || detail::non_narrowing_resource_constructible<resource_storage_type, RR&>)
         && (std::is_nothrow_constructible_v<D, DD> || std::is_constructible_v<D, DD&>)
     constexpr unique_resource(factory_tag, RR&& resource, DD&& deleter, bool execute_on_reset) noexcept(
         (std::is_nothrow_constructible_v<resource_storage_type, RR>
@@ -548,9 +552,10 @@ public:
     = default;
 
     template <typename RR, typename DD>
-        requires std::is_constructible_v<resource_storage_type, RR> && std::is_constructible_v<D, DD>
+        requires detail::non_narrowing_resource_constructible<resource_storage_type, RR>
+        && std::is_constructible_v<D, DD>
         && (std::is_nothrow_constructible_v<resource_storage_type, RR>
-            || std::is_constructible_v<resource_storage_type, RR&>)
+            || detail::non_narrowing_resource_constructible<resource_storage_type, RR&>)
         && (std::is_nothrow_constructible_v<D, DD> || std::is_constructible_v<D, DD&>)
     constexpr unique_resource(RR&& resource, DD&& deleter) noexcept(
         (std::is_nothrow_constructible_v<resource_storage_type, RR>
@@ -558,12 +563,9 @@ public:
         && (std::is_nothrow_constructible_v<D, DD> || std::is_nothrow_constructible_v<D, DD&>))
         : storage_(std::forward<RR>(resource), std::forward<DD>(deleter), true) {}
 
-    constexpr unique_resource(unique_resource&& rhs) noexcept(
-        std::is_nothrow_move_constructible_v<resource_storage_type> && std::is_nothrow_move_constructible_v<D>)
-        requires(std::is_nothrow_move_constructible_v<resource_storage_type>
-                    || std::is_copy_constructible_v<resource_storage_type>)
-        && (std::is_nothrow_move_constructible_v<D> || std::is_copy_constructible_v<D>)
-        : storage_(std::move(rhs.storage_)) {}
+    unique_resource(unique_resource&&)
+        requires detail::nothrow_movable_or_copyable<resource_storage_type> && detail::nothrow_movable_or_copyable<D>
+    = default;
 
     constexpr ~unique_resource() noexcept { storage_.reset(); }
 
@@ -573,8 +575,8 @@ public:
     constexpr unique_resource& operator=(unique_resource&& rhs) noexcept(
         std::is_nothrow_move_assignable_v<resource_storage_type> && std::is_nothrow_move_assignable_v<D>)
         requires(std::is_nothrow_move_assignable_v<resource_storage_type>
-                    || std::is_assignable_v<resource_storage_type&, resource_storage_type&>)
-        && (std::is_nothrow_move_assignable_v<D> || std::is_assignable_v<D&, D&>)
+                    || std::is_copy_assignable_v<resource_storage_type>)
+        && (std::is_nothrow_move_assignable_v<D> || std::is_copy_assignable_v<D>)
     {
         if (this == &rhs) { return *this; }
 
