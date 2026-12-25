@@ -438,6 +438,11 @@ template <typename R, typename D>
 concept unique_resource_types = unique_resource_resource<R> && unique_resource_value<D>
     && requires(D& deleter, resource_argument_t<R> resource) { deleter(resource); };
 
+template <typename R, typename S>
+concept comparable_with_invalid = requires(R&& r, const S& s) {
+    { (r == s) ? true : false } -> std::same_as<bool>;
+};
+
 } // namespace detail
 
 template <typename EF>
@@ -542,6 +547,7 @@ class [[nodiscard]] unique_resource {
         : storage_(std::forward<RR>(resource), std::forward<DD>(deleter), execute_on_reset) {}
 
     template <typename RR, typename DD, typename S>
+        requires detail::comparable_with_invalid<RR, S>
     friend constexpr unique_resource<std::decay_t<RR>, std::decay_t<DD>> make_unique_resource_checked(
         RR&&, const S&, DD&&) noexcept(std::is_nothrow_constructible_v<std::decay_t<RR>, RR>
         && std::is_nothrow_constructible_v<std::decay_t<DD>, DD>);
@@ -616,13 +622,10 @@ public:
 template <typename R, typename D> unique_resource(R, D) -> unique_resource<R, D>;
 
 template <typename R, typename D, typename S = std::decay_t<R>>
+    requires detail::comparable_with_invalid<R, S>
 [[nodiscard]] constexpr unique_resource<std::decay_t<R>, std::decay_t<D>> make_unique_resource_checked(
     R&& resource, const S& invalid, D&& deleter) noexcept(std::is_nothrow_constructible_v<std::decay_t<R>, R>
     && std::is_nothrow_constructible_v<std::decay_t<D>, D>) {
-    static_assert(
-        requires {
-            { (resource == invalid) ? true : false } -> std::same_as<bool>;
-        }, "The resource must be comparable with the invalid value");
     const bool is_valid = !((resource == invalid) ? true : false);
 
     using result_type = unique_resource<std::decay_t<R>, std::decay_t<D>>;
