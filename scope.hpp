@@ -21,6 +21,7 @@
 #elif __cplusplus <= 202002L
 #error "scope.hpp requires C++23 or later"
 #endif
+#define STX_LIB_VERSION 202612L
 
 #include <concepts>
 #include <exception>
