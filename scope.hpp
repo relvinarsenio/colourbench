@@ -37,7 +37,47 @@
 namespace stx {
 namespace detail {
 
+template <typename T, typename U>
+concept non_narrowing_scalar = !std::is_scalar_v<T> || requires(U&& value) { T { std::forward<U>(value) }; };
+
+template <typename T, typename U>
+concept non_narrowing_resource_constructible = std::is_constructible_v<T, U> && non_narrowing_scalar<T, U>;
+
 template <typename R> using resource_argument_t = std::conditional_t<std::is_reference_v<R>, R, R&>;
+
+template <typename T, typename U>
+using forward_if_nothrow_t = std::conditional_t<std::is_nothrow_constructible_v<T, U>, std::add_rvalue_reference_t<U>,
+    std::add_lvalue_reference_t<std::remove_reference_t<U>>>;
+
+template <typename T, typename U>
+inline constexpr bool nothrow_forward_if_nothrow_constructible_v
+    = std::is_nothrow_constructible_v<T, forward_if_nothrow_t<T, U>>;
+
+template <typename T, typename U>
+concept nothrow_resource_constructible
+    = nothrow_forward_if_nothrow_constructible_v<T, U> && non_narrowing_scalar<T, forward_if_nothrow_t<T, U>>;
+
+template <typename RS, typename D, typename RR, typename DD>
+concept resource_storage_constructible
+    = non_narrowing_resource_constructible<RS, RR> && std::is_constructible_v<D, DD>
+    && (nothrow_resource_constructible<RS, RR>
+        || non_narrowing_resource_constructible<RS, RR&>)
+    && (std::is_nothrow_constructible_v<D, DD> || std::is_constructible_v<D, DD&>);
+
+template <typename RS, typename D, typename RR, typename DD>
+concept nothrow_resource_storage_constructible
+    = nothrow_resource_constructible<RS, RR> && nothrow_forward_if_nothrow_constructible_v<D, DD>;
+
+template <typename R, typename S>
+concept comparable_with_invalid = requires(R&& r, const S& s) {
+    { (r == s) ? true : false } -> std::same_as<bool>;
+};
+
+template <typename R, typename D, typename S>
+concept nothrow_make_checked
+    = comparable_with_invalid<R, S> && noexcept((std::declval<R&>() == std::declval<const S&>()) ? true : false)
+    && nothrow_resource_constructible<std::decay_t<R>, R>
+    && nothrow_forward_if_nothrow_constructible_v<std::decay_t<D>, D>;
 
 template <typename EF>
 concept scope_exit_object = std::is_object_v<EF> && std::destructible<EF>;
@@ -52,10 +92,6 @@ concept scope_exit_function
 
 template <typename T>
 concept nothrow_movable_or_copyable = std::is_nothrow_move_constructible_v<T> || std::is_copy_constructible_v<T>;
-
-template <typename T, typename U>
-concept non_narrowing_resource_constructible
-    = std::is_constructible_v<T, U> && (!std::is_scalar_v<T> || requires(U&& value) { T { std::forward<U>(value) }; });
 
 template <typename EF, typename EFP>
 concept scope_function_argument = std::constructible_from<EF, EFP> && std::invocable<EFP&>
@@ -213,30 +249,36 @@ private:
     std::optional<D> deleter_;
     bool execute_on_reset_ { false };
 
-    template <typename RR, typename DD>
-    [[nodiscard]] static constexpr resource_storage_type construct_resource(
-        RR&& resource, [[maybe_unused]] DD& deleter, [[maybe_unused]] bool execute_on_reset)
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-        try
-#endif
-    {
-        if constexpr (std::is_scalar_v<resource_storage_type>
-            && !std::is_nothrow_constructible_v<resource_storage_type, RR>) {
-            return resource_storage_type { resource };
-        } else if constexpr (std::is_scalar_v<resource_storage_type>) {
-            return resource_storage_type { std::forward<RR>(resource) };
-        } else if constexpr (std::is_nothrow_constructible_v<resource_storage_type, RR>) {
-            return resource_storage_type(std::forward<RR>(resource));
+    template <typename RR>
+    [[nodiscard]] static constexpr resource_storage_type construct_resource_value(RR&& resource) noexcept(
+        nothrow_resource_constructible<resource_storage_type, RR>) {
+        using argument_type = forward_if_nothrow_t<resource_storage_type, RR>;
+
+        if constexpr (std::is_scalar_v<resource_storage_type>) {
+            return resource_storage_type { std::forward<argument_type>(resource) };
         } else {
-            return resource_storage_type(resource);
+            return resource_storage_type(std::forward<argument_type>(resource));
         }
     }
+
+    template <typename RR, typename DD>
+    [[nodiscard]] static constexpr resource_storage_type construct_resource(RR&& resource, [[maybe_unused]] DD& deleter,
+        [[maybe_unused]] bool execute_on_reset) noexcept(nothrow_resource_constructible<resource_storage_type, RR>) {
+        if constexpr (nothrow_resource_constructible<resource_storage_type, RR>) {
+            return construct_resource_value(std::forward<RR>(resource));
+        } else {
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-    catch (...) {
-        if (execute_on_reset) { deleter(resource); }
-        throw;
-    }
+            try {
+                return construct_resource_value(std::forward<RR>(resource));
+            } catch (...) {
+                if (execute_on_reset) { deleter(resource); }
+                throw;
+            }
+#else
+            return construct_resource_value(std::forward<RR>(resource));
 #endif
+        }
+    }
 
     [[nodiscard]] constexpr decltype(auto) resource_argument() noexcept {
         if constexpr (std::is_reference_v<R>) {
@@ -255,11 +297,8 @@ private:
     }
 
     template <typename DD> constexpr void construct_deleter(DD&& deleter) {
-        if constexpr (std::is_nothrow_constructible_v<D, DD>) {
-            deleter_.emplace(std::forward<DD>(deleter));
-        } else {
-            deleter_.emplace(deleter);
-        }
+        using argument_type = forward_if_nothrow_t<D, DD>;
+        deleter_.emplace(std::forward<argument_type>(deleter));
     }
 
     constexpr void construct_deleter_from(unique_resource_storage& rhs) {
@@ -278,14 +317,9 @@ public:
         , execute_on_reset_ { false } {}
 
     template <typename RR, typename DD>
-        requires non_narrowing_resource_constructible<resource_storage_type, RR> && std::is_constructible_v<D, DD>
-                     && (std::is_nothrow_constructible_v<resource_storage_type, RR>
-                         || non_narrowing_resource_constructible<resource_storage_type, RR&>)
-                     && (std::is_nothrow_constructible_v<D, DD> || std::is_constructible_v<D, DD&>)
+        requires resource_storage_constructible<resource_storage_type, D, RR, DD>
     constexpr unique_resource_storage(RR&& resource, DD&& deleter, bool execute_on_reset) noexcept(
-        (std::is_nothrow_constructible_v<resource_storage_type, RR>
-            || std::is_nothrow_constructible_v<resource_storage_type, RR&>)
-        && (std::is_nothrow_constructible_v<D, DD> || std::is_nothrow_constructible_v<D, DD&>))
+        nothrow_resource_storage_constructible<resource_storage_type, D, RR, DD>)
         : resource_(construct_resource(std::forward<RR>(resource), deleter, execute_on_reset))
         , deleter_ {}
         , execute_on_reset_ { execute_on_reset } {
@@ -296,18 +330,8 @@ public:
                 stored_deleter(stored_resource);
             }, "The supplied and stored deleters must accept the relevant resources");
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-        if constexpr (std::is_nothrow_constructible_v<resource_storage_type, RR>
-            || std::is_nothrow_constructible_v<resource_storage_type, RR&>) {
-            if constexpr (std::is_nothrow_constructible_v<D, DD> || std::is_nothrow_constructible_v<D, DD&>) {
-                construct_deleter(std::forward<DD>(deleter));
-            } else {
-                try {
-                    construct_deleter(std::forward<DD>(deleter));
-                } catch (...) {
-                    if (execute_on_reset_) { deleter(resource_argument()); }
-                    throw;
-                }
-            }
+        if constexpr (nothrow_forward_if_nothrow_constructible_v<D, DD>) {
+            construct_deleter(std::forward<DD>(deleter));
         } else {
             try {
                 construct_deleter(std::forward<DD>(deleter));
@@ -387,7 +411,7 @@ public:
     }
 
     template <typename RR>
-        requires(!std::reference_constructs_from_temporary_v<R, RR>
+        requires(!std::reference_constructs_from_temporary_v<R, RR> && non_narrowing_scalar<resource_storage_type, RR>
             && (std::is_nothrow_assignable_v<resource_storage_type&, RR>
                 || std::is_assignable_v<resource_storage_type&, const std::remove_reference_t<RR>&>))
     constexpr void reset(RR&& resource) {
@@ -438,11 +462,6 @@ concept unique_resource_resource
 template <typename R, typename D>
 concept unique_resource_types = unique_resource_resource<R> && unique_resource_value<D>
     && requires(D& deleter, resource_argument_t<R> resource) { deleter(resource); };
-
-template <typename R, typename S>
-concept comparable_with_invalid = requires(R&& r, const S& s) {
-    { (r == s) ? true : false } -> std::same_as<bool>;
-};
 
 } // namespace detail
 
@@ -536,22 +555,15 @@ class [[nodiscard]] unique_resource {
     struct factory_tag {};
 
     template <typename RR, typename DD>
-        requires detail::non_narrowing_resource_constructible<resource_storage_type, RR>
-        && std::is_constructible_v<D, DD>
-        && (std::is_nothrow_constructible_v<resource_storage_type, RR>
-            || detail::non_narrowing_resource_constructible<resource_storage_type, RR&>)
-        && (std::is_nothrow_constructible_v<D, DD> || std::is_constructible_v<D, DD&>)
+        requires detail::resource_storage_constructible<resource_storage_type, D, RR, DD>
     constexpr unique_resource(factory_tag, RR&& resource, DD&& deleter, bool execute_on_reset) noexcept(
-        (std::is_nothrow_constructible_v<resource_storage_type, RR>
-            || std::is_nothrow_constructible_v<resource_storage_type, RR&>)
-        && (std::is_nothrow_constructible_v<D, DD> || std::is_nothrow_constructible_v<D, DD&>))
+        detail::nothrow_resource_storage_constructible<resource_storage_type, D, RR, DD>)
         : storage_(std::forward<RR>(resource), std::forward<DD>(deleter), execute_on_reset) {}
 
     template <typename RR, typename DD, typename S>
         requires detail::comparable_with_invalid<RR, S>
     friend constexpr unique_resource<std::decay_t<RR>, std::decay_t<DD>> make_unique_resource_checked(
-        RR&&, const S&, DD&&) noexcept(std::is_nothrow_constructible_v<std::decay_t<RR>, RR>
-        && std::is_nothrow_constructible_v<std::decay_t<DD>, DD>);
+        RR&&, const S&, DD&&) noexcept(detail::nothrow_make_checked<RR, DD, S>);
 
 public:
     constexpr unique_resource()
@@ -559,15 +571,9 @@ public:
     = default;
 
     template <typename RR, typename DD>
-        requires detail::non_narrowing_resource_constructible<resource_storage_type, RR>
-        && std::is_constructible_v<D, DD>
-        && (std::is_nothrow_constructible_v<resource_storage_type, RR>
-            || detail::non_narrowing_resource_constructible<resource_storage_type, RR&>)
-        && (std::is_nothrow_constructible_v<D, DD> || std::is_constructible_v<D, DD&>)
+        requires detail::resource_storage_constructible<resource_storage_type, D, RR, DD>
     constexpr unique_resource(RR&& resource, DD&& deleter) noexcept(
-        (std::is_nothrow_constructible_v<resource_storage_type, RR>
-            || std::is_nothrow_constructible_v<resource_storage_type, RR&>)
-        && (std::is_nothrow_constructible_v<D, DD> || std::is_nothrow_constructible_v<D, DD&>))
+        detail::nothrow_resource_storage_constructible<resource_storage_type, D, RR, DD>)
         : storage_(std::forward<RR>(resource), std::forward<DD>(deleter), true) {}
 
     unique_resource(unique_resource&&)
@@ -595,6 +601,7 @@ public:
 
     template <typename RR>
         requires(!std::reference_constructs_from_temporary_v<R, RR>
+            && detail::non_narrowing_scalar<resource_storage_type, RR>
             && (std::is_nothrow_assignable_v<resource_storage_type&, RR>
                 || std::is_assignable_v<resource_storage_type&, const std::remove_reference_t<RR>&>))
     constexpr void reset(RR&& resource) {
@@ -625,8 +632,7 @@ template <typename R, typename D> unique_resource(R, D) -> unique_resource<R, D>
 template <typename R, typename D, typename S = std::decay_t<R>>
     requires detail::comparable_with_invalid<R, S>
 [[nodiscard]] constexpr unique_resource<std::decay_t<R>, std::decay_t<D>> make_unique_resource_checked(
-    R&& resource, const S& invalid, D&& deleter) noexcept(std::is_nothrow_constructible_v<std::decay_t<R>, R>
-    && std::is_nothrow_constructible_v<std::decay_t<D>, D>) {
+    R&& resource, const S& invalid, D&& deleter) noexcept(detail::nothrow_make_checked<R, D, S>) {
     const bool is_valid = !((resource == invalid) ? true : false);
 
     using result_type = unique_resource<std::decay_t<R>, std::decay_t<D>>;
